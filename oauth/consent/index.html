@@ -87,6 +87,9 @@
   footer { margin-top: 40px; font-size: 13.5px; color: var(--ink-60); text-align: center; }
   footer a { color: var(--reddish-brown); }
   [hidden] { display: none !important; }
+  /* Robot check (makeCaptcha): takes no space until Cloudflare wants a click. */
+  .captcha-slot { display: flex; justify-content: center; }
+  .captcha-slot[data-open] { margin-top: 18px; }
 </style>
 </head>
 <body>
@@ -109,6 +112,7 @@
         <input id="email" type="email" autocomplete="username" required>
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="current-password" required>
+        <div id="signin-captcha" class="captcha-slot"></div>
         <div class="actions">
           <button class="primary" type="submit" id="signin-btn">Sign in</button>
         </div>
@@ -182,6 +186,89 @@ const show = (id) => {
   for (const s of ['loading', 'signin', 'consent', 'done', 'fatal']) $(s).hidden = s !== id
 }
 const fatal = (msg) => { $('fatal-body').textContent = msg; show('fatal') }
+
+// ---- Robot check (Cloudflare Turnstile) ----
+// Off until public.auth_captcha_config switches it on (fn_auth_captcha_config);
+// then every request carries a token. Same behaviour as the website's
+// src/auth/captcha.tsx, including the fallback: if Supabase refuses a request
+// for want of a token, the check is brought up and the request sent once more.
+// Supabase's own CAPTCHA switch refuses any request without one.
+function makeCaptcha(client, slot, action) {
+  var widget = null, token = null, waiting = [], config = null, loading = null;
+  function settings() {
+    if (!config) config = client.rpc("fn_auth_captcha_config").then(function (res) {
+      if (res.error || !res.data) { config = null; return {}; }
+      return res.data;
+    }, function () { config = null; return {}; });
+    return config;
+  }
+  function loadScript() {
+    if (window.turnstile) return Promise.resolve();
+    if (!loading) loading = new Promise(function (resolve, reject) {
+      var s = document.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      s.onload = function () { resolve(); };
+      s.onerror = function () { loading = null; s.remove(); reject(new Error("Turnstile did not load")); };
+      document.head.appendChild(s);
+    });
+    return loading;
+  }
+  function render(siteKey) {
+    return loadScript().then(function () {
+      if (widget !== null) return;
+      widget = window.turnstile.render(slot, {
+        sitekey: siteKey, action: action, theme: "light", appearance: "interaction-only",
+        callback: function (t) { token = t; waiting.splice(0).forEach(function (w) { w(t); }); },
+        "expired-callback": function () { token = null; },
+        "error-callback": function () { token = null; },
+        "before-interactive-callback": function () { slot.setAttribute("data-open", ""); }
+      });
+    });
+  }
+  function nextToken() {
+    if (token) { var t = token; token = null; return Promise.resolve(t); }
+    return new Promise(function (resolve) {
+      var timer = setTimeout(function () { resolve(null); }, 90000);
+      waiting.push(function (t) { clearTimeout(timer); token = null; resolve(t); });
+    });
+  }
+  function refused(error) {
+    return !!error && (error.code === "captcha_failed" || /captcha/i.test(error.message || ""));
+  }
+  function send(request) {
+    if (widget === null) return request(undefined);
+    return nextToken().then(function (t) {
+      if (!t) return { error: { message: "Complete the security check, then try again.", code: "captcha_pending" } };
+      return request(t).then(
+        function (res) { window.turnstile.reset(widget); return res; },
+        function (err) { window.turnstile.reset(widget); throw err; });
+    });
+  }
+  return {
+    // Call when the form comes into view: the check runs while the person types.
+    start: function () {
+      settings().then(function (c) { if (c.enabled && c.site_key) return render(c.site_key); })
+        .catch(function () {});
+    },
+    // request(captchaToken) makes the Supabase call; resolves to its { data, error }.
+    run: function (request) {
+      return send(request).then(function (res) {
+        if (widget !== null || !refused(res.error)) return res;
+        return settings().then(function (c) {
+          if (!c.site_key) return res;
+          return render(c.site_key).then(function () { return send(request); }, function () { return res; });
+        });
+      });
+    },
+    // What to show when the check is why a request failed, else null.
+    message: function (error) {
+      if (error && error.code === "captcha_pending") return error.message;
+      return refused(error) ? "The security check didn't go through. Please try again." : null;
+    }
+  };
+}
+
+const captcha = makeCaptcha(supabase, $('signin-captcha'), 'sign_in')
 
 // Supabase sends the user here with ?authorization_id=…
 const authorizationId =
@@ -292,14 +379,15 @@ $('signin-form').addEventListener('submit', async (e) => {
   $('signin-error').hidden = true
   $('signin-btn').disabled = true
   $('signin-btn').textContent = 'Signing in…'
-  const { error } = await supabase.auth.signInWithPassword({
+  const { error } = await captcha.run((captchaToken) => supabase.auth.signInWithPassword({
     email: $('email').value.trim(),
     password: $('password').value,
-  })
+    options: { captchaToken },
+  }))
   $('signin-btn').disabled = false
   $('signin-btn').textContent = 'Sign in'
   if (error) {
-    $('signin-error').textContent = error.message || 'Could not sign in. Check your email and password.'
+    $('signin-error').textContent = captcha.message(error) || error.message || 'Could not sign in. Check your email and password.'
     $('signin-error').hidden = false
     return
   }
@@ -318,6 +406,7 @@ if (!authorizationId) {
     loadConsent()
   } else {
     show('signin')
+    captcha.start()
   }
 }
 </script>
